@@ -88,8 +88,8 @@ class DragonPet:
         self.vh = max(80, int(self.scene.h * self.scale))
 
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        x = max(0, sw - self.vw - 26)
-        y = max(0, sh - self.vh - 70)
+        x = max(0, sw - self.vw - 27)
+        y = max(0, sh - self.vh - 72)
         self.root.geometry(f"{self.vw}x{self.vh}+{x}+{y}")
 
         self.canvas = tk.Canvas(self.root, width=self.vw, height=self.vh,
