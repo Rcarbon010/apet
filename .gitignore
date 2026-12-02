@@ -1,0 +1,9 @@
+﻿__pycache__/
+*.pyc
+config.json
+memory.json
+preview_small.png
+tools/*.png
+dist/
+build/
+*.spec
