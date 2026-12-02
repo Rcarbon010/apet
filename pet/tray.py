@@ -19,6 +19,8 @@ WM_NULL = 0x0000
 
 NIM_ADD, NIM_DELETE = 0, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x1, 0x2, 0x4
+NIF_INFO = 0x10
+NIIF_INFO = 0x1
 MF_STRING, MF_SEPARATOR = 0x0, 0x800
 TPM_RIGHTBUTTON, TPM_RETURNCMD, TPM_NONOTIFY = 0x0002, 0x0100, 0x0080
 
@@ -174,6 +176,22 @@ class TrayIcon:
         self._thread.start()
         self._ready.wait(timeout)
         return self
+
+    def notify(self, title, text, timeout=6000):
+        """托盘气泡提示（不阻塞）。"""
+        try:
+            nid = NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+            nid.hWnd = self.hwnd
+            nid.uID = 1
+            nid.uFlags = NIF_INFO
+            nid.szInfoTitle = (title or "龙娘")[:62]
+            nid.szInfo = (text or "")[:250]
+            nid.dwInfoFlags = NIIF_INFO
+            nid.uVersion = timeout
+            shell32.Shell_NotifyIconW(1, ctypes.byref(nid))   # NIM_MODIFY
+        except Exception:
+            pass
 
     def set_tooltip(self, text):
         try:

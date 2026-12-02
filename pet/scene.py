@@ -29,8 +29,6 @@ CHAR_W, CHAR_H = 649, 853
 KBD_W = 430                      # 键盘显示宽度（相对角色缩小）
 KBD_X, KBD_Y = 300, 660          # 键盘左上角
 CANVAS_W, CANVAS_H = 800, 884
-BUBBLE_W, BUBBLE_H = 300, 104
-BUBBLE_X, BUBBLE_Y = 452, 92
 BTN_Y = 838                      # 按钮条
 KEY_ORIGIN = (790, 488)          # 原场景里键盘图的左上角（用于换算按键坐标）
 KBD_ORIG_W = 882
@@ -217,67 +215,35 @@ class PetScene:
                   fill=(0, 0, 0, 70))
         return sh.filter(ImageFilter.GaussianBlur(18 * k))
 
-    # ---------------- 按键发光 ----------------
+    # ---------------- 按键发光（加强版：三层光晕 + 白热核心） ----------------
     def glow(self, name, inten=1.0):
-        key = name
-        cached = self._glow_cache.get(key)
+        cached = self._glow_cache.get(name)
         if cached is not None:
             return cached
         k = self.scale
         cx, cy, hw, hh = self.centers.get(name, (0, 0, 6 * k, 6 * k))
-        w = int(max(26 * k, hw * 4.2))
-        h = int(max(18 * k, hh * 4.2))
+        w = int(max(34 * k, hw * 6.2))
+        h = int(max(24 * k, hh * 6.2))
         img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
-        for i in range(6, 0, -1):
-            t = i / 6
-            pad = int(3 * k * t)
+        # 外层大光晕
+        for i in range(7, 0, -1):
+            t = i / 7
+            pad = int(2 * k * t)
             d.ellipse([pad, pad, w - pad, h - pad],
-                      outline=(180, 96, 255, int(38 * (1 - t) + 12)),
-                      width=max(1, int(5 * k * t)))
-        d.ellipse([w * 0.2, h * 0.24, w * 0.8, h * 0.76], fill=(188, 104, 255, 90))
-        d.rounded_rectangle([w * 0.3, h * 0.32, w * 0.7, h * 0.68], radius=max(2, int(3 * k)),
-                            outline=(252, 226, 255, 245), width=max(1, int(2 * k)))
-        img = img.filter(ImageFilter.GaussianBlur(1.4 * k))
-        self._glow_cache[key] = img
+                      outline=(178, 92, 255, int(52 * (1 - t) + 18)),
+                      width=max(2, int(7 * k * t)))
+        # 中层填充
+        d.ellipse([w * 0.14, h * 0.18, w * 0.86, h * 0.82], fill=(188, 104, 255, 120))
+        d.ellipse([w * 0.24, h * 0.28, w * 0.76, h * 0.72], fill=(214, 150, 255, 150))
+        # 白热核心 + 键帽描边
+        d.rounded_rectangle([w * 0.28, h * 0.3, w * 0.72, h * 0.7],
+                            radius=max(2, int(4 * k)),
+                            fill=(240, 225, 255, 120),
+                            outline=(255, 250, 255, 255), width=max(2, int(3 * k)))
+        img = img.filter(ImageFilter.GaussianBlur(1.2 * k))
+        self._glow_cache[name] = img
         return img
-
-    # ---------------- 气泡 ----------------
-    def bubble(self, text, alpha=1.0):
-        k = self.scale
-        w, h = int(BUBBLE_W * k), int(BUBBLE_H * k)
-        img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        d = ImageDraw.Draw(img)
-        a = int(248 * alpha)
-        r = int(14 * k)
-        d.rounded_rectangle([0, 0, w - 1, h - int(12 * k)], radius=r,
-                            fill=(24, 24, 33, a), outline=(120, 120, 145, int(200 * alpha)),
-                            width=max(1, int(1.5 * k)))
-        d.polygon([(int(60 * k), h - int(14 * k)), (int(92 * k), h - int(14 * k)),
-                   (int(58 * k), h - 1)], fill=(24, 24, 33, a))
-
-        f = self._f_cn
-        max_w = w - int(28 * k)
-        lines, cur = [], ""
-        for ch in text.replace("\r", ""):
-            if ch == "\n":
-                lines.append(cur)
-                cur = ""
-                continue
-            if text_w(f, cur + ch) <= max_w:
-                cur += ch
-            else:
-                lines.append(cur)
-                cur = ch
-        if cur or not lines:
-            lines.append(cur)
-        lines = lines[:4]
-        lh = int(22 * k)
-        top = max(int(8 * k), (h - int(12 * k) - len(lines) * lh) // 2)
-        for i, ln in enumerate(lines):
-            d.text((int(14 * k), top + i * lh), ln, font=f, fill=(242, 246, 254, a))
-        return img
-
     # ---------------- 按钮条 ----------------
     def buttons_layer(self, st: UIState):
         k = self.scale
@@ -317,9 +283,6 @@ class PetScene:
             cx, cy, _, _ = self.centers.get(name, (0, 0, 0, 0))
             img.alpha_composite(g, (int(cx - g.width / 2), int(cy - g.height / 2)))
 
-        if st.bubble and st.bubble_alpha > 0.02:
-            img.alpha_composite(self.bubble(st.bubble, st.bubble_alpha),
-                                (int(BUBBLE_X * self.scale), int(BUBBLE_Y * self.scale)))
 
         img.alpha_composite(self.buttons_layer(st))
         return img

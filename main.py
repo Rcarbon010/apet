@@ -41,7 +41,7 @@ DEFAULT_CONFIG = {
     "monitor": True,
     "autostart": False,
     "hotkey_hide": "f8",
-    "char_height_ratio": 0.45,      # 角色高度占屏幕高度的比例（"半个人大"）
+    "char_height_ratio": 0.3105,   # 角色高度占屏幕高度比例（当前 = 上一版的 69%）
     "deepseek": {"api_key": "", "model": "deepseek-chat",
                  "base_url": "https://api.deepseek.com"},
 }
@@ -153,7 +153,7 @@ class DragonPet:
 
         self.poller = KeyPoller(self.on_key_down, lambda n: None).start()
         self._start_tray()
-        self.show_bubble("龙娘上线啦～双击我聊天。", 4500)
+        self.say("龙娘上线啦～双击我聊天。")
 
     # ---------------- 渲染 ----------------
     def repaint(self):
@@ -167,7 +167,7 @@ class DragonPet:
         # 按键亮度衰减
         if self.state.keys:
             for name in list(self.state.keys):
-                v = self.state.keys[name] * 0.86
+                v = self.state.keys[name] * 0.90
                 if v < 0.03:
                     self.state.keys.pop(name, None)
                 else:
@@ -254,6 +254,15 @@ class DragonPet:
         except Exception as e:
             self.show_bubble("设置失败：" + str(e)[:20], 3000)
 
+    def say(self, text):
+        try:
+            if self.tray:
+                self.tray.notify("龙娘", text)
+        except Exception:
+            pass
+        if os.environ.get("DRAGONPET_DEBUG"):
+            dbg("say: " + str(text))
+
     def hide(self):
         self.win.hide()
 
@@ -275,16 +284,11 @@ class DragonPet:
             return
         self.state.keys[name] = 1.0
         self.dirty = True
-        if (len(name) == 1 or name in ("space", "enter", "esc", "tab", "backspace")) \
-                and self.state.bubble_alpha <= 0.05:
-            self.show_bubble(KEY_QUOTES[0].format(k=name.upper()), 1600)
 
     # ---------------- 气泡 ----------------
     def show_bubble(self, text, ms=4000):
-        self.state.bubble = text
-        self.state.bubble_alpha = 1.0
-        self._bubble_until = time.time() + ms / 1000.0
-        self.dirty = True
+        """桌宠身上不再画气泡，改成系统托盘气泡提示。"""
+        self.say(text)
 
     # ---------------- 聊天 ----------------
     def ask_chat(self):
