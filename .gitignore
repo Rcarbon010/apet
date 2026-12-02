@@ -4,6 +4,8 @@ config.json
 memory.json
 preview_small.png
 tools/*.png
+tools/*.txt
+run.cmd
 dist/
 build/
 *.spec
