@@ -1,8 +1,8 @@
 ﻿# -*- coding: utf-8 -*-
-"""龙娘桌宠 —— Windows 桌面程序入口。
+"""龙娘桌宠 —— 透明背景桌宠（Win32 分层窗口 + Pillow 合成）。
 
-pythonw main.py            正常启动（无控制台）
-python  main.py            带控制台，便于看报错
+DragonPet.exe              直接启动
+DragonPet.exe --autostart on/off   写/删开机启动项
 """
 from __future__ import annotations
 
@@ -11,19 +11,16 @@ import json
 import os
 import sys
 import threading
-import tkinter as tk
-import tkinter.messagebox as mbox
-from tkinter import simpledialog
-
-from PIL import ImageTk
+import time
 
 from pet.chat import ChatEngine
-from pet.core import KeyPoller, Scene, UIState
+from pet.scene import (CANVAS_H, CANVAS_W, CHAR_H, KeyPoller, PetScene, UIState)
 from pet.tray import TrayIcon
+from pet.win32win import (IDM_AUTOSTART, IDM_CHAT, IDM_HIDE, IDM_MODE, IDM_MONITOR,
+                          IDM_QUIT, LayeredWindow)
 
 
 def _base_dir():
-    """打包成 exe 后，资源在临时解包目录，配置要放在 exe 旁边。"""
     if getattr(sys, "frozen", False):
         return os.path.dirname(sys.executable)
     return os.path.dirname(os.path.abspath(__file__))
@@ -37,29 +34,34 @@ def _res_dir():
 
 BASE_DIR = _base_dir()
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
-SCENE_PATH = os.path.join(_res_dir(), "assets", "scene.png")
+ASSETS = os.path.join(_res_dir(), "assets")
 
 DEFAULT_CONFIG = {
     "mode": "local",
     "monitor": True,
-    "topmost": True,
     "autostart": False,
     "hotkey_hide": "f8",
-    "height": 1080,          # 目标窗口高度（自动等比换算宽度）
-    "deepseek": {
-        "api_key": "",
-        "model": "deepseek-chat",
-        "base_url": "https://api.deepseek.com",
-    },
+    "char_height_ratio": 0.45,      # 角色高度占屏幕高度的比例（"半个人大"）
+    "deepseek": {"api_key": "", "model": "deepseek-chat",
+                 "base_url": "https://api.deepseek.com"},
 }
 
 KEY_QUOTES = ["嗯？是按下了 {k} 呢～", "这个键，我记住啦：{k}", "{k} 吗？手感不错嘛。"]
 
 
-def enable_dpi_awareness():
-    """让窗口按物理像素渲染，1080p 下文字不糊。"""
+def dbg(msg):
+    if not os.environ.get("DRAGONPET_DEBUG"):
+        return
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)   # PER_MONITOR_AWARE
+        with open(os.path.join(BASE_DIR, "debug.log"), "a", encoding="utf-8") as f:
+            f.write("%.3f %s\n" % (time.time(), msg))
+    except Exception:
+        pass
+
+
+def enable_dpi_awareness():
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
         try:
             ctypes.windll.user32.SetProcessDPIAware()
@@ -68,7 +70,6 @@ def enable_dpi_awareness():
 
 
 def app_command():
-    """返回写进注册表的启动命令（打包后指向 exe 本身）。"""
     if getattr(sys, "frozen", False):
         return f'"{sys.executable}"'
     pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
@@ -76,8 +77,7 @@ def app_command():
     return f'"{exe}" "{os.path.join(BASE_DIR, "main.py")}"'
 
 
-def write_autostart(enable: bool) -> bool:
-    """写 / 删 HKCU Run 项，返回是否成功。"""
+def write_autostart(enable: bool):
     import winreg
     key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
                          r"Software\Microsoft\Windows\CurrentVersion\Run", 0,
@@ -92,7 +92,6 @@ def write_autostart(enable: bool) -> bool:
                 pass
     finally:
         winreg.CloseKey(key)
-    return True
 
 
 def load_config():
@@ -121,197 +120,129 @@ class DragonPet:
         self.cfg = load_config()
         self.state = UIState(mode=self.cfg.get("mode", "local"),
                              monitor=bool(self.cfg.get("monitor", True)))
-
-        self.root = tk.Tk()
-        self.root.withdraw()
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
-
-        # ---- 尺寸：默认高度 1080，屏幕装不下时等比缩 ----
-        target_h = int(self.cfg.get("height", 1080))
-        scale = min(target_h / 941.0, (sw - 80) / 1672.0, (sh - 90) / 941.0)
-        scale = max(0.25, min(scale, 1.6))
-        self.scene = Scene(SCENE_PATH, scale=scale)
         self.chat = ChatEngine(self.cfg)
 
-        self.root.title("龙娘桌宠")
-        self.root.overrideredirect(True)
-        if self.cfg.get("topmost", True):
-            self.root.attributes("-topmost", True)
-        x = max(0, sw - self.scene.w - 24)
-        y = max(0, sh - self.scene.h - 60)
-        self.root.geometry(f"{self.scene.w}x{self.scene.h}+{x}+{y}")
+        sw = ctypes.windll.user32.GetSystemMetrics(0)
+        sh = ctypes.windll.user32.GetSystemMetrics(1)
 
-        self.canvas = tk.Canvas(self.root, width=self.scene.w, height=self.scene.h,
-                                highlightthickness=0, bd=0, bg="#000000")
-        self.canvas.pack(fill="both", expand=True)
-        self.tkimg = ImageTk.PhotoImage(self.scene.compose(self.state))
-        self.canvas.create_image(0, 0, image=self.tkimg, anchor="nw")
-        self.root.deiconify()
+        ratio = float(self.cfg.get("char_height_ratio", 0.45))
+        scale = min((sh * ratio) / CHAR_H, (sw * 0.42) / CANVAS_W, 1.6)
+        scale = max(0.25, scale)
 
-        self._drag = None
-        self._bubble_job = None
-        self._fade_job = None
-        self._build_menu()
-        self._bind()
-        self._start_keys()
+        self.scene = PetScene(os.path.join(ASSETS, "character.png"),
+                              os.path.join(ASSETS, "keyboard.png"), scale=scale)
+        self.win = LayeredWindow(self.scene.w, self.scene.h, "龙娘桌宠")
+        x = max(0, sw - self.scene.w - int(36 * scale))
+        y = max(0, sh - self.scene.h - int(72 * scale))
+        self.win.create(x, y)
+        dbg("screen=%dx%d scale=%.3f canvas=%dx%d pos=%d,%d" % (sw, sh, scale, self.scene.w, self.scene.h, x, y))
+
+        self.win.on_click = self.on_click
+        self.win.on_move = self.on_move
+        self.win.on_double = lambda x, y: self.ask_chat()
+        self.win.on_menu = self.on_menu
+        self.win.menu_state = self.menu_state
+        self.win.debug = dbg
+        self.win.on_timer = self.on_timer
+
+        self.dirty = True
+        self._fade_until = 0.0
+        self._bubble_until = 0.0
+        self._hover = ""
+        self._last_frame = 0.0
+
+        self.poller = KeyPoller(self.on_key_down, lambda n: None).start()
         self._start_tray()
-        self._show_bubble("龙娘已上线～双击我聊天，右键看菜单。", 5200)
+        self.show_bubble("龙娘上线啦～双击我聊天。", 4500)
 
-    # ------------------------------------------------------------ 菜单
-    def _build_menu(self):
-        self.menu = tk.Menu(self.root, tearoff=0)
-        self.menu.add_command(label="和我聊天…", command=self.ask_chat)
-        self.menu.add_command(label="切换聊天模式", command=self.toggle_mode)
-        self.mon_var = tk.BooleanVar(value=self.state.monitor)
-        self.menu.add_checkbutton(label="键盘监听", command=self.toggle_monitor,
-                                  variable=self.mon_var)
-        self.auto_var = tk.BooleanVar(value=bool(self.cfg.get("autostart")))
-        self.menu.add_checkbutton(label="开机自动启动", command=self.toggle_autostart,
-                                  variable=self.auto_var)
-        self.menu.add_separator()
-        self.menu.add_command(label="隐藏（F8 唤回）", command=self.hide)
-        self.menu.add_command(label="退出", command=self.quit)
+    # ---------------- 渲染 ----------------
+    def repaint(self):
+        img = self.scene.compose(self.state)
+        self.win.set_image(img)
+        self.dirty = False
 
-    def _bind(self):
-        self.canvas.bind("<ButtonPress-1>", self.on_press)
-        self.canvas.bind("<B1-Motion>", self.on_drag)
-        self.canvas.bind("<ButtonRelease-1>", self.on_release)
-        self.canvas.bind("<Button-3>", lambda e: self.menu.tk_popup(e.x_root, e.y_root))
-        self.canvas.bind("<Double-Button-1>", lambda e: self.ask_chat())
+    def on_timer(self):
+        now = time.time()
+        changed = False
+        # 按键亮度衰减
+        if self.state.keys:
+            for name in list(self.state.keys):
+                v = self.state.keys[name] * 0.86
+                if v < 0.03:
+                    self.state.keys.pop(name, None)
+                else:
+                    self.state.keys[name] = v
+                changed = True
+        # 气泡淡出
+        if self.state.bubble and now > self._bubble_until:
+            self.state.bubble_alpha -= 0.07
+            if self.state.bubble_alpha <= 0:
+                self.state.bubble_alpha = 0.0
+                self.state.bubble = ""
+            changed = True
+        if changed or self.dirty:
+            self.repaint()
 
-    # ------------------------------------------------------------ 刷新
-    def refresh(self, box=None):
-        self.tkimg.paste(self.scene.compose(self.state))
-
-    # ------------------------------------------------------------ 按键
-    def _start_keys(self):
-        self.poller = KeyPoller(self.on_key_down, self.on_key_up).start()
-
-    def on_key_down(self, name):
-        if name == self.cfg.get("hotkey_hide", "f8"):
-            self.root.after(0, self.toggle_visible)
+    # ---------------- 交互 ----------------
+    def on_move(self, x, y, dragging):
+        if dragging:
             return
-        if not self.state.monitor:
+        hover = self.scene.hit_button(x, y)
+        if hover != self._hover:
+            self._hover = hover
+            self.state.hover_btn = hover
+            self.dirty = True
+
+    def on_click(self, x, y):
+        btn = self.scene.hit_button(x, y)
+        dbg("click %s,%s -> %r" % (x, y, btn))
+        if btn == "min":
+            self.hide()
             return
-        self.root.after(0, self._glow, name)
+        if btn == "close":
+            self.quit()
+            return
+        if btn == "gear":
+            self.open_menu()
+            return
+        self.show_bubble("双击我说话呀～", 1500)
 
-    def on_key_up(self, name):
-        pass
+    def open_menu(self):
+        self.win.show_menu_at_cursor(self.menu_state())
 
-    def _glow(self, name):
-        self.state.keys[name] = 1.0
-        self.refresh()
-        if self._fade_job is None:
-            self._fade_job = self.root.after(45, self._fade_tick)
-        if len(name) == 1 or name in ("space", "enter", "esc", "tab", "backspace"):
-            if self.state.bubble_alpha <= 0.05:
-                self._show_bubble(KEY_QUOTES[0].format(k=name.upper()), 1800)
+    def menu_state(self):
+        return {"mode": self.state.mode, "monitor": self.state.monitor,
+                "autostart": bool(self.cfg.get("autostart"))}
 
-    def _fade_tick(self):
-        alive = False
-        for k in list(self.state.keys):
-            v = self.state.keys[k] * 0.80
-            if v < 0.03:
-                self.state.keys.pop(k, None)
-            else:
-                self.state.keys[k] = v
-                alive = True
-        self.refresh()
-        self._fade_job = self.root.after(45, self._fade_tick) if alive else None
-
-    # ------------------------------------------------------------ 交互
-    def _panel_hit(self, x, y):
-        px0, py0, px1, py1 = self.scene.panel_box
-        if not (px0 <= x <= px1 and py0 <= y <= py1):
-            return None
-        k = self.scene.scale
-        ly = y - py0
-        if 96 * k <= ly <= 140 * k:
-            return "mode"
-        if 150 * k <= ly <= 200 * k and x - px0 > (px1 - px0) * 0.55:
-            return "monitor"
-        return None
-
-    def on_press(self, e):
-        hit = self._panel_hit(e.x, e.y)
-        if hit == "mode":
+    def on_menu(self, cmd):
+        if cmd == IDM_CHAT:
+            self.ask_chat()
+        elif cmd == IDM_MODE:
             self.toggle_mode()
-            return
-        if hit == "monitor":
+        elif cmd == IDM_MONITOR:
             self.toggle_monitor()
-            return
-        self._drag = (e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y())
+        elif cmd == IDM_AUTOSTART:
+            self.toggle_autostart()
+        elif cmd == IDM_HIDE:
+            self.hide()
+        elif cmd == IDM_QUIT:
+            self.quit()
 
-    def on_drag(self, e):
-        if self._drag:
-            self.root.geometry(f"+{e.x_root - self._drag[0]}+{e.y_root - self._drag[1]}")
-
-    def on_release(self, e):
-        self._drag = None
-
-    # ------------------------------------------------------------ 面板
     def toggle_mode(self):
         self.state.mode = "deepseek" if self.state.mode == "local" else "local"
         self.cfg["mode"] = self.state.mode
         save_config(self.cfg)
-        self.refresh()
-        tip = "DeepSeek 在线模式" if self.state.mode == "deepseek" else "本地离线模式"
-        self._show_bubble("聊天模式切成：" + tip, 2200)
+        self.dirty = True
+        self.show_bubble("聊天模式：" + ("DeepSeek 在线" if self.state.mode == "deepseek"
+                                        else "本地离线"), 2000)
 
     def toggle_monitor(self):
         self.state.monitor = not self.state.monitor
         self.cfg["monitor"] = self.state.monitor
         save_config(self.cfg)
-        self.mon_var.set(self.state.monitor)
         self.state.keys.clear()
-        self.refresh()
-        self._show_bubble("键盘监听已" + ("开启" if self.state.monitor else "关闭"), 1800)
-
-    # ------------------------------------------------------------ 气泡
-    def _show_bubble(self, text, ms=4000):
-        self.state.bubble = text
-        self.state.bubble_alpha = 1.0
-        self.refresh()
-        if self._bubble_job:
-            self.root.after_cancel(self._bubble_job)
-        self._bubble_job = self.root.after(ms, self._hide_bubble)
-
-    def _hide_bubble(self):
-        self.state.bubble_alpha -= 0.22
-        if self.state.bubble_alpha <= 0:
-            self.state.bubble_alpha = 0.0
-            self.state.bubble = ""
-            self.refresh()
-            return
-        self.refresh()
-        self._bubble_job = self.root.after(60, self._hide_bubble)
-
-    # ------------------------------------------------------------ 聊天
-    def ask_chat(self):
-        text = simpledialog.askstring("和龙娘说句话", "想对我说什么？", parent=self.root)
-        if not text:
-            return
-        self._show_bubble("…", 800)
-        threading.Thread(target=self._chat_worker, args=(text,), daemon=True).start()
-
-    def _chat_worker(self, text):
-        answer = self.chat.reply(text)
-        self.root.after(0, lambda: self._show_bubble(answer, 6000))
-
-    # ------------------------------------------------------------ 窗口
-    def hide(self):
-        self.root.withdraw()
-
-    def show(self):
-        self.root.deiconify()
-        self.root.attributes("-topmost", bool(self.cfg.get("topmost", True)))
-
-    def toggle_visible(self):
-        if self.root.state() == "withdrawn":
-            self.show()
-        else:
-            self.hide()
+        self.dirty = True
+        self.show_bubble("键盘监听已" + ("开启" if self.state.monitor else "关闭"), 1800)
 
     def toggle_autostart(self):
         enable = not bool(self.cfg.get("autostart"))
@@ -319,23 +250,75 @@ class DragonPet:
             write_autostart(enable)
             self.cfg["autostart"] = enable
             save_config(self.cfg)
-            self.auto_var.set(enable)
-            self._show_bubble("开机自启已" + ("打开" if enable else "关闭"), 2000)
+            self.show_bubble("开机自启已" + ("打开" if enable else "关闭"), 2000)
         except Exception as e:
-            mbox.showerror("设置失败", str(e))
+            self.show_bubble("设置失败：" + str(e)[:20], 3000)
 
-    # ------------------------------------------------------------ 托盘
+    def hide(self):
+        self.win.hide()
+
+    def show(self):
+        self.win.show()
+
+    def toggle_visible(self):
+        if self.win.is_visible():
+            self.hide()
+        else:
+            self.show()
+
+    # ---------------- 按键 ----------------
+    def on_key_down(self, name):
+        if name == self.cfg.get("hotkey_hide", "f8"):
+            self.toggle_visible()
+            return
+        if not self.state.monitor:
+            return
+        self.state.keys[name] = 1.0
+        self.dirty = True
+        if (len(name) == 1 or name in ("space", "enter", "esc", "tab", "backspace")) \
+                and self.state.bubble_alpha <= 0.05:
+            self.show_bubble(KEY_QUOTES[0].format(k=name.upper()), 1600)
+
+    # ---------------- 气泡 ----------------
+    def show_bubble(self, text, ms=4000):
+        self.state.bubble = text
+        self.state.bubble_alpha = 1.0
+        self._bubble_until = time.time() + ms / 1000.0
+        self.dirty = True
+
+    # ---------------- 聊天 ----------------
+    def ask_chat(self):
+        try:
+            import tkinter as tk
+            from tkinter import simpledialog
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            text = simpledialog.askstring("和龙娘说句话", "想对我说什么？", parent=root)
+            root.destroy()
+        except Exception:
+            return
+        if not text:
+            return
+        self.show_bubble("…", 800)
+        threading.Thread(target=self._chat_worker, args=(text,), daemon=True).start()
+
+    def _chat_worker(self, text):
+        answer = self.chat.reply(text)
+        self.show_bubble(answer, 6000)
+
+    # ---------------- 托盘 ----------------
     def _start_tray(self):
         try:
             self.tray = TrayIcon("龙娘桌宠",
-                                 on_show=lambda: self.root.after(0, self.toggle_visible),
-                                 on_autostart=lambda: self.root.after(0, self.toggle_autostart),
-                                 on_quit=lambda: self.root.after(0, self.quit)).start()
-        except Exception as e:
+                                 on_show=self.toggle_visible,
+                                 on_autostart=self.toggle_autostart,
+                                 on_quit=self.quit).start()
+        except Exception:
             self.tray = None
-            print("托盘启动失败（不影响使用）：", e)
 
     def quit(self):
+        dbg("quit called")
         try:
             self.poller.stop()
         except Exception:
@@ -345,10 +328,12 @@ class DragonPet:
                 self.tray.quit()
         except Exception:
             pass
-        self.root.destroy()
+        self.win.destroy()
 
     def run(self):
-        self.root.mainloop()
+        self.repaint()
+        self.win.show()
+        self.win.run()
 
 
 def main():
@@ -362,14 +347,11 @@ def main():
             cfg = load_config()
             cfg["autostart"] = val
             save_config(cfg)
-            print("autostart", "on" if val else "off", "->", app_command())
+            print("autostart", "on" if val else "off")
         except Exception as e:
             print("failed:", e)
         return
     enable_dpi_awareness()
-    if not os.path.exists(SCENE_PATH):
-        print("缺少素材：", SCENE_PATH)
-        return
     DragonPet().run()
 
 
