@@ -153,7 +153,7 @@ class DragonPet:
 
         self.poller = KeyPoller(self.on_key_down, lambda n: None).start()
         self._start_tray()
-        self.say("龙娘上线啦～双击我聊天。")
+
 
     # ---------------- 渲染 ----------------
     def repaint(self):
@@ -180,7 +180,7 @@ class DragonPet:
                 self.state.bubble_alpha = 0.0
                 self.state.bubble = ""
             changed = True
-        if changed or self.dirty:
+        if (changed or self.dirty) and not getattr(self.win, "dragging", False):
             self.repaint()
 
     # ---------------- 交互 ----------------
@@ -205,7 +205,7 @@ class DragonPet:
         if btn == "gear":
             self.open_menu()
             return
-        self.show_bubble("双击我说话呀～", 1500)
+
 
     def open_menu(self):
         self.win.show_menu_at_cursor(self.menu_state())
@@ -233,8 +233,7 @@ class DragonPet:
         self.cfg["mode"] = self.state.mode
         save_config(self.cfg)
         self.dirty = True
-        self.show_bubble("聊天模式：" + ("DeepSeek 在线" if self.state.mode == "deepseek"
-                                        else "本地离线"), 2000)
+
 
     def toggle_monitor(self):
         self.state.monitor = not self.state.monitor
@@ -242,7 +241,7 @@ class DragonPet:
         save_config(self.cfg)
         self.state.keys.clear()
         self.dirty = True
-        self.show_bubble("键盘监听已" + ("开启" if self.state.monitor else "关闭"), 1800)
+
 
     def toggle_autostart(self):
         enable = not bool(self.cfg.get("autostart"))
@@ -250,18 +249,13 @@ class DragonPet:
             write_autostart(enable)
             self.cfg["autostart"] = enable
             save_config(self.cfg)
-            self.show_bubble("开机自启已" + ("打开" if enable else "关闭"), 2000)
+
         except Exception as e:
-            self.show_bubble("设置失败：" + str(e)[:20], 3000)
+            self.show_bubble("我：设置开机自启失败\n龙娘：" + str(e)[:30], 6000)
 
     def say(self, text):
-        try:
-            if self.tray:
-                self.tray.notify("龙娘", text)
-        except Exception:
-            pass
-        if os.environ.get("DRAGONPET_DEBUG"):
-            dbg("say: " + str(text))
+        """不再弹 Windows 通知，只写调试日志。"""
+        dbg("say: " + str(text))
 
     def hide(self):
         self.win.hide()
@@ -286,9 +280,11 @@ class DragonPet:
         self.dirty = True
 
     # ---------------- 气泡 ----------------
-    def show_bubble(self, text, ms=4000):
-        """桌宠身上不再画气泡，改成系统托盘气泡提示。"""
-        self.say(text)
+    def show_bubble(self, text, ms=8000):
+        self.state.bubble = text
+        self.state.bubble_alpha = 1.0
+        self._bubble_until = time.time() + ms / 1000.0
+        self.dirty = True
 
     # ---------------- 聊天 ----------------
     def ask_chat(self):
@@ -304,12 +300,12 @@ class DragonPet:
             return
         if not text:
             return
-        self.show_bubble("…", 800)
+        self.show_bubble("我：" + text, 30000)
         threading.Thread(target=self._chat_worker, args=(text,), daemon=True).start()
 
     def _chat_worker(self, text):
         answer = self.chat.reply(text)
-        self.show_bubble(answer, 6000)
+        self.show_bubble("我：" + text + "\n龙娘：" + answer, 12000)
 
     # ---------------- 托盘 ----------------
     def _start_tray(self):

@@ -32,6 +32,8 @@ CANVAS_W, CANVAS_H = 800, 884
 BTN_Y = 838                      # 按钮条
 KEY_ORIGIN = (790, 488)          # 原场景里键盘图的左上角（用于换算按键坐标）
 KBD_ORIG_W = 882
+BUBBLE_W, BUBBLE_H = 300, 132
+BUBBLE_X, BUBBLE_Y = 452, 72
 
 
 def _font(path, size):
@@ -244,6 +246,39 @@ class PetScene:
         img = img.filter(ImageFilter.GaussianBlur(1.2 * k))
         self._glow_cache[name] = img
         return img
+    # ---------------- 气泡（只用于聊天：显示我的输入 + 当前回复） ----------------
+    def bubble(self, text, alpha=1.0):
+        k = self.scale
+        w, h = int(BUBBLE_W * k), int(BUBBLE_H * k)
+        img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        a = int(246 * alpha)
+        d.rounded_rectangle([0, 0, w - 1, h - int(14 * k)], radius=int(14 * k),
+                            fill=(26, 26, 36, a),
+                            outline=(126, 126, 152, int(210 * alpha)),
+                            width=max(1, int(1.6 * k)))
+        d.polygon([(int(52 * k), h - int(16 * k)), (int(86 * k), h - int(16 * k)),
+                   (int(50 * k), h - 1)], fill=(26, 26, 36, a))
+
+        f = _font(FONT_CN, max(11.5, 15 * k))
+        lh = int(max(16, 21 * k))
+        max_w = w - int(24 * k)
+        rows = []
+        for para in text.split("\n"):
+            cur = ""
+            for ch in para:
+                if text_w(f, cur + ch) <= max_w:
+                    cur += ch
+                else:
+                    rows.append(cur)
+                    cur = ch
+            rows.append(cur)
+        rows = rows[:6]
+        top = max(int(7 * k), (h - int(14 * k) - len(rows) * lh) // 2)
+        for i, ln in enumerate(rows):
+            color = (168, 214, 255, a) if ln.startswith("我：") else (244, 246, 252, a)
+            d.text((int(13 * k), top + i * lh), ln, font=f, fill=color)
+        return img
     # ---------------- 按钮条 ----------------
     def buttons_layer(self, st: UIState):
         k = self.scale
@@ -269,11 +304,18 @@ class PetScene:
         return img
 
     # ---------------- 合成 ----------------
+    def _static(self):
+        """阴影 + 人物 + 键盘 只合成一次，之后每帧 copy。"""
+        if getattr(self, "_cache_static", None) is None:
+            base = Image.new("RGBA", (self.w, self.h), (0, 0, 0, 0))
+            base.alpha_composite(self._shadow)
+            base.alpha_composite(self.char, self.char_pos)
+            base.alpha_composite(self.kbd, self.kbd_pos)
+            self._cache_static = base
+        return self._cache_static
+
     def compose(self, st: UIState):
-        img = Image.new("RGBA", (self.w, self.h), (0, 0, 0, 0))
-        img.alpha_composite(self._shadow)
-        img.alpha_composite(self.char, self.char_pos)
-        img.alpha_composite(self.kbd, self.kbd_pos)
+        img = self._static().copy()
 
         for name, inten in list(st.keys.items()):
             if inten <= 0.02:
@@ -283,6 +325,10 @@ class PetScene:
             cx, cy, _, _ = self.centers.get(name, (0, 0, 0, 0))
             img.alpha_composite(g, (int(cx - g.width / 2), int(cy - g.height / 2)))
 
+
+        if st.bubble and st.bubble_alpha > 0.02:
+            img.alpha_composite(self.bubble(st.bubble, st.bubble_alpha),
+                                (int(BUBBLE_X * self.scale), int(BUBBLE_Y * self.scale)))
 
         img.alpha_composite(self.buttons_layer(st))
         return img

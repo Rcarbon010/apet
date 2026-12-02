@@ -98,6 +98,7 @@ user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
                                 ctypes.c_int, ctypes.c_int, wintypes.UINT]
 user32.SetWindowPos.restype = wintypes.BOOL
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
 user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT,
                             ctypes.c_void_p]
 user32.SetTimer.restype = ctypes.c_size_t
@@ -139,6 +140,7 @@ class LayeredWindow:
         self.menu_state = None     # () -> dict（勾选状态）
         self.debug = None          # 调试日志回调
         self._drag = None
+        self.dragging = False
         self._moved = 0
         self._down_pos = None
 
@@ -160,7 +162,7 @@ class LayeredWindow:
         self.hdc_screen = user32.GetDC(None)
         self.mem_dc = gdi32.CreateCompatibleDC(self.hdc_screen)
         self._make_dib()
-        user32.SetTimer(self.hwnd, 1, 33, None)
+        user32.SetTimer(self.hwnd, 1, 20, None)
         return self
 
     def _make_dib(self):
@@ -242,28 +244,31 @@ class LayeredWindow:
                     self.on_timer()
                 return 0
             if msg == WM_LBUTTONDOWN:
-                self._down_pos = (lparam & 0xFFFF, (lparam >> 16) & 0xFFFF)
-                if self.debug:
-                    self.debug("LBUTTONDOWN raw=%r -> %r" % (lparam, self._down_pos))
+                pt = wintypes.POINT()
+                user32.GetCursorPos(ctypes.byref(pt))     # 用屏幕坐标，避免窗口移动后坐标回授抖动
                 r = wintypes.RECT()
                 user32.GetWindowRect(hwnd, ctypes.byref(r))
-                self._drag = (self._down_pos[0], self._down_pos[1], r.left, r.top)
+                self._drag = (pt.x, pt.y, r.left, r.top)
+                self.dragging = True
                 self._moved = 0
                 return 0
             if msg == WM_MOUSEMOVE:
                 x, y = lparam & 0xFFFF, (lparam >> 16) & 0xFFFF
                 if self._drag:
-                    dx = x - self._drag[0]
-                    dy = y - self._drag[1]
+                    pt = wintypes.POINT()
+                    user32.GetCursorPos(ctypes.byref(pt))
+                    dx = pt.x - self._drag[0]
+                    dy = pt.y - self._drag[1]
                     self._moved = max(self._moved, abs(dx) + abs(dy))
                     self.move(self._drag[2] + dx, self._drag[3] + dy)
-                if self.on_move:
-                    self.on_move(x, y, bool(self._drag))
+                elif self.on_move:
+                    self.on_move(x, y, False)
                 return 0
             if msg == WM_LBUTTONUP:
                 x, y = lparam & 0xFFFF, (lparam >> 16) & 0xFFFF
                 was_drag = self._moved > 4
                 self._drag = None
+                self.dragging = False
                 if not was_drag and self.on_click:
                     self.on_click(x, y)
                 return 0
