@@ -3,10 +3,8 @@
 config.json
 memory.json
 debug.log
-preview_small.png
 tools/*.png
 tools/*.txt
-run.cmd
 dist/
 build/
 *.spec
