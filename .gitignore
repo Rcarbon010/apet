@@ -9,3 +9,4 @@ run.cmd
 dist/
 build/
 *.spec
+*.spec.bak

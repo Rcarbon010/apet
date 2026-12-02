@@ -1,8 +1,8 @@
 ﻿# -*- coding: utf-8 -*-
 """核心层：按键监听、键盘布局标定、画面合成（面板 / 气泡 / 按键发光）。
 
-所有绘制用 Pillow 离屏合成，Tk 只负责显示一张图；
-这样动画、局部刷新、无 Tk 预览（tools/preview.py）都能复用同一套代码。
+绘制用 Pillow 离屏合成，Tk 只负责显示一张图；
+Scene(scale=...) 会按比例把底图和所有 UI 一起放大，保证 1080p 下文字仍然锐利。
 """
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ ROOT = os.path.dirname(HERE)
 TXT = (238, 242, 250)
 SUB = (150, 158, 176)
 MINT = (74, 222, 158)
-PURPLE = (178, 90, 255)
 
 FONT_CN = r"C:\Windows\Fonts\msyh.ttc"
 FONT_CN_B = r"C:\Windows\Fonts\msyhbd.ttc"
@@ -29,7 +28,7 @@ FONT_ICON = r"C:\Windows\Fonts\seguisym.ttf"
 
 def _font(path, size):
     try:
-        return ImageFont.truetype(path, size)
+        return ImageFont.truetype(path, max(9, int(size)))
     except Exception:
         return ImageFont.load_default()
 
@@ -117,11 +116,11 @@ ROWS = [
 
 @dataclass
 class KeyMap:
-    """键盘行列 → 画面像素（四点双线性插值，兼容透视倾斜）。"""
-    tl: tuple = (903, 545)      # Esc 中心
-    tr: tuple = (1600, 540)     # F12 中心
-    bl: tuple = (858, 720)      # 左 Ctrl 中心
-    br: tuple = (1578, 715)     # 右 Ctrl 中心
+    """键盘行列 → 底图像素（四点双线性插值，兼容透视倾斜）。坐标为原图 1672×941 空间。"""
+    tl: tuple = (903, 545)
+    tr: tuple = (1600, 540)
+    bl: tuple = (858, 720)
+    br: tuple = (1578, 715)
 
     def pos(self, r, c):
         tl, tr, bl, br = self.tl, self.tr, self.bl, self.br
@@ -151,7 +150,7 @@ class KeyMap:
 @dataclass
 class UIState:
     running: bool = True
-    mode: str = "local"                 # local | deepseek
+    mode: str = "local"
     monitor: bool = True
     bubble: str = ""
     bubble_alpha: float = 0.0
@@ -161,120 +160,145 @@ class UIState:
 # ------------------------------------------------------------------ 画面
 class Scene:
     def __init__(self, scene_path, keymap: KeyMap | None = None,
-                 panel_box=(1232, 44, 1660, 368), bubble_box=(678, 188, 908, 352)):
-        self.base = Image.open(scene_path).convert("RGB")
-        self.w, self.h = self.base.size
+                 panel_box=(1232, 44, 1660, 368), bubble_box=(678, 188, 908, 352),
+                 scale: float = 1.0):
+        self.scale = max(0.2, float(scale))
+        k = self.scale
+        img = Image.open(scene_path).convert("RGB")
+        if abs(k - 1.0) > 1e-3:
+            img = img.resize((max(1, int(img.width * k)), max(1, int(img.height * k))),
+                             Image.LANCZOS)
+        self.base = img
+        self.w, self.h = img.size
         self.km = keymap or KeyMap()
-        self.centers = self.km.centers()
-        self.panel_box = panel_box
-        self.bubble_box = bubble_box
+        self.centers = {n: (x * k, y * k, hw * k, hh * k)
+                        for n, (x, y, hw, hh) in self.km.centers().items()}
+        self.panel_box = tuple(int(v * k) for v in panel_box)
+        self.bubble_box = tuple(int(v * k) for v in bubble_box)
         self._glow_cache = {}
         self._backdrop_cache = {}
-        self._f_cn = _font(FONT_CN, 18)
-        self._f_cnb = _font(FONT_CN_B, 24)
-        self._f_small = _font(FONT_CN, 15)
-        self._f_tiny = _font(FONT_CN, 14)
-        self._f_icon = _font(FONT_ICON, 22)
+        self._f_cn = _font(FONT_CN, 18 * k)
+        self._f_cnb = _font(FONT_CN_B, 24 * k)
+        self._f_small = _font(FONT_CN, 15 * k)
+        self._f_tiny = _font(FONT_CN, 14 * k)
+        self._f_icon = _font(FONT_ICON, 22 * k)
 
     # ---------------- 单键发光 ----------------
     def glow(self, name, scale=1.0):
         key = (name, round(scale, 2))
         if key in self._glow_cache:
             return self._glow_cache[key]
-        cx, cy, hw, hh = self.centers.get(name, (0, 0, 20, 12))
-        w = int(max(54, hw * 3.4) * scale)
-        h = int(max(34, hh * 3.4) * scale)
+        k = self.scale
+        cx, cy, hw, hh = self.centers.get(name, (0, 0, 20 * k, 12 * k))
+        w = int(max(54 * k, hw * 3.4) * scale)
+        h = int(max(34 * k, hh * 3.4) * scale)
         img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
         for i in range(8, 0, -1):
             t = i / 8
-            pad = int(4 * t)
+            pad = int(4 * k * t)
             d.ellipse([pad, pad, w - pad, h - pad],
-                      outline=(178, 90, 255, int(32 * (1 - t) + 10)), width=max(2, int(8 * t)))
+                      outline=(178, 90, 255, int(32 * (1 - t) + 10)),
+                      width=max(2, int(8 * k * t)))
         d.ellipse([w * 0.18, h * 0.22, w * 0.82, h * 0.78], fill=(186, 100, 255, 74))
-        d.rounded_rectangle([w * 0.3, h * 0.3, w * 0.7, h * 0.7], radius=5,
-                            outline=(250, 224, 255, 240), width=2)
-        img = img.filter(ImageFilter.GaussianBlur(radius=1.6))
+        d.rounded_rectangle([w * 0.3, h * 0.3, w * 0.7, h * 0.7], radius=max(3, int(5 * k)),
+                            outline=(250, 224, 255, 240), width=max(2, int(2 * k)))
+        img = img.filter(ImageFilter.GaussianBlur(radius=1.6 * k))
         self._glow_cache[key] = img
         return img
 
-    # ---------------- 背景打磨（盖掉原图烘焙的面板） ----------------
+    # ---------------- 背景打磨 ----------------
     def backdrop(self, box, blur=10.0, dark=0.45, radius=16):
         key = (box, blur, dark, radius)
         cached = self._backdrop_cache.get(key)
         if cached is not None:
             return cached
-        patch = self.base.crop(box).filter(ImageFilter.GaussianBlur(blur))
+        patch = self.base.crop(box).filter(ImageFilter.GaussianBlur(blur * self.scale))
         patch = Image.eval(patch, lambda v: int(v * (1 - dark))).convert("RGBA")
         mask = Image.new("L", patch.size, 0)
         ImageDraw.Draw(mask).rounded_rectangle(
-            [0, 0, patch.width - 1, patch.height - 1], radius=radius, fill=255)
+            [0, 0, patch.width - 1, patch.height - 1],
+            radius=int(radius * self.scale), fill=255)
         patch.putalpha(mask)
         self._backdrop_cache[key] = patch
         return patch
 
     # ---------------- 控制面板 ----------------
     def panel(self, st: UIState):
+        k = self.scale
         x0, y0, x1, y1 = self.panel_box
         w, h = x1 - x0, y1 - y0
         img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
-        d.rounded_rectangle([0, 0, w - 1, h - 1], radius=20, fill=(20, 20, 28, 250),
-                            outline=(82, 82, 104, 170), width=1)
-        pad = 26
+        d.rounded_rectangle([0, 0, w - 1, h - 1], radius=int(20 * k),
+                            fill=(20, 20, 28, 250), outline=(82, 82, 104, 170),
+                            width=max(1, int(k)))
+        pad = int(26 * k)
 
-        d.text((pad, 20), "\u2699", font=self._f_icon, fill=(232, 236, 246))
-        d.text((pad + 36, 20), "桌宠控制", font=self._f_cnb, fill=TXT)
+        d.text((pad, int(20 * k)), "\u2699", font=self._f_icon, fill=(232, 236, 246))
+        d.text((pad + int(36 * k), int(19 * k)), "桌宠控制", font=self._f_cnb, fill=TXT)
 
-        y = 78
-        d.ellipse([pad + 2, y + 5, pad + 16, y + 19],
+        y = int(78 * k)
+        d.ellipse([pad + int(2 * k), y + int(5 * k), pad + int(16 * k), y + int(19 * k)],
                   fill=MINT if st.running else (150, 150, 160))
-        d.text((pad + 28, y), "状态：" + ("运行中" if st.running else "已暂停"),
+        d.text((pad + int(28 * k), y), "状态：" + ("运行中" if st.running else "已暂停"),
                font=self._f_cn, fill=TXT)
 
-        y = 122
+        y = int(122 * k)
         d.text((pad, y), "聊天模式：", font=self._f_cn, fill=TXT)
-        chip_x = pad + 108
+        chip_x = pad + int(108 * k)
         chip_w = w - chip_x - pad
-        d.rounded_rectangle([chip_x, y - 7, chip_x + chip_w, y + 33], radius=9,
-                            fill=(46, 46, 60, 240), outline=(88, 88, 110, 190))
+        d.rounded_rectangle([chip_x, y - int(7 * k), chip_x + chip_w, y + int(33 * k)],
+                            radius=int(9 * k), fill=(46, 46, 60, 240),
+                            outline=(88, 88, 110, 190), width=max(1, int(k)))
         label = "本地互动（离线）" if st.mode == "local" else "DeepSeek（在线）"
-        d.text((chip_x + 14, y - 1), label, font=self._f_small, fill=(230, 234, 244))
-        ax, ay = chip_x + chip_w - 20, y + 13
-        d.line([ax - 5, ay - 3, ax, ay + 4], fill=SUB, width=2)
-        d.line([ax, ay + 4, ax + 5, ay - 3], fill=SUB, width=2)
+        d.text((chip_x + int(14 * k), y - int(1 * k)), label, font=self._f_small,
+               fill=(230, 234, 244))
+        ax, ay = chip_x + chip_w - int(20 * k), y + int(13 * k)
+        d.line([ax - int(5 * k), ay - int(3 * k), ax, ay + int(4 * k)], fill=SUB,
+               width=max(1, int(2 * k)))
+        d.line([ax, ay + int(4 * k), ax + int(5 * k), ay - int(3 * k)], fill=SUB,
+               width=max(1, int(2 * k)))
 
-        d.line([pad, 176, w - pad, 176], fill=(72, 72, 90, 170), width=1)
+        d.line([pad, int(176 * k), w - pad, int(176 * k)], fill=(72, 72, 90, 170),
+               width=max(1, int(k)))
 
-        y = 194
+        y = int(194 * k)
         d.text((pad, y), "\u2328", font=self._f_icon, fill=(232, 236, 246))
-        d.text((pad + 34, y), "键盘监听", font=self._f_cn, fill=TXT)
-        sw_w, sw_h = 50, 26
+        d.text((pad + int(34 * k), y), "键盘监听", font=self._f_cn, fill=TXT)
+        sw_w, sw_h = int(50 * k), int(26 * k)
         sx = w - pad - sw_w
-        sy = y - 3
+        sy = y - int(3 * k)
         on = st.monitor
         d.rounded_rectangle([sx, sy, sx + sw_w, sy + sw_h], radius=sw_h // 2,
                             fill=(150, 84, 232) if on else (72, 72, 86))
-        kx = sx + sw_w - sw_h + 3 if on else sx + 3
-        d.ellipse([kx, sy + 3, kx + sw_h - 6, sy + sw_h - 3], fill=(250, 250, 252))
+        kx = sx + sw_w - sw_h + int(3 * k) if on else sx + int(3 * k)
+        d.ellipse([kx, sy + int(3 * k), kx + sw_h - int(6 * k), sy + sw_h - int(3 * k)],
+                  fill=(250, 250, 252))
 
-        d.text((pad, 250), "\u24d8", font=self._f_icon, fill=SUB)
-        d.text((pad + 26, 251), "按下键盘，看看对应按键吧！", font=self._f_tiny, fill=SUB)
+        d.text((pad, int(250 * k)), "\u24d8", font=self._f_icon, fill=SUB)
+        d.text((pad + int(26 * k), int(251 * k)), "按下键盘，看看对应按键吧！",
+               font=self._f_tiny, fill=SUB)
         return img
 
-    # ---------------- 气泡（固定尺寸，正好盖住原图烘焙的那个） ----------------
+    # ---------------- 气泡 ----------------
     def bubble(self, text, alpha=1.0):
+        k = self.scale
         x0, y0, x1, y1 = self.bubble_box
         w, h = x1 - x0, y1 - y0
         img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
         a = int(250 * alpha)
-        d.rounded_rectangle([0, 0, w - 1, h - 16], radius=16, fill=(28, 28, 38, a),
-                            outline=(104, 104, 126, int(200 * alpha)), width=2)
-        d.polygon([(48, h - 18), (88, h - 18), (54, h - 2)], fill=(28, 28, 38, a))
+        tail_h = int(16 * k)
+        d.rounded_rectangle([0, 0, w - 1, h - tail_h], radius=int(16 * k),
+                            fill=(28, 28, 38, a), outline=(104, 104, 126, int(200 * alpha)),
+                            width=max(1, int(2 * k)))
+        d.polygon([(int(48 * k), h - tail_h - int(2 * k)),
+                   (int(88 * k), h - tail_h - int(2 * k)),
+                   (int(54 * k), h - 2)], fill=(28, 28, 38, a))
 
         f = self._f_cn
-        max_w = w - 36
+        max_w = w - int(36 * k)
         lines, cur = [], ""
         for ch in text.replace("\r", ""):
             if ch == "\n":
@@ -289,25 +313,25 @@ class Scene:
         if cur or not lines:
             lines.append(cur)
         lines = lines[:5]
-        block_h = len(lines) * 27
-        top = max(10, (h - 16 - block_h) // 2)
+        lh = int(27 * k)
+        block_h = len(lines) * lh
+        top = max(int(10 * k), (h - tail_h - block_h) // 2)
         for i, ln in enumerate(lines):
-            d.text((18, top + i * 27), ln, font=f, fill=(240, 244, 252, a))
+            d.text((int(18 * k), top + i * lh), ln, font=f, fill=(240, 244, 252, a))
         return img
 
     # ---------------- 合成一帧 ----------------
     def compose(self, st: UIState, box=None):
         if box is None:
             img = self.base.copy()
-            ox = 0
+            ox = oy = 0
         else:
-            ox = box[0]
+            ox, oy = box[0], box[1]
             img = self.base.crop(box)
 
         def paste(overlay, pos):
-            img.paste(overlay, (pos[0] - ox, pos[1] - (0 if box is None else box[1])), overlay)
+            img.paste(overlay, (int(pos[0] - ox), int(pos[1] - oy)), overlay)
 
-        # 键盘发光
         for name, inten in list(st.keys.items()):
             if inten <= 0.02:
                 continue
@@ -316,13 +340,12 @@ class Scene:
             cx, cy, _, _ = self.centers.get(name, (0, 0, 0, 0))
             paste(g, (int(cx - g.width / 2), int(cy - g.height / 2)))
 
-        # 面板（垫一层磨砂，盖掉原图烘焙的面板）
         px0, py0, _, _ = self.panel_box
         paste(self.backdrop(self.panel_box, radius=20), (px0, py0))
         paste(self.panel(st), (px0, py0))
 
-        # 气泡（固定尺寸，正好盖住原图烘焙的那一个）
         if st.bubble and st.bubble_alpha > 0.02:
-            paste(self.bubble(st.bubble, st.bubble_alpha), (self.bubble_box[0], self.bubble_box[1]))
+            paste(self.bubble(st.bubble, st.bubble_alpha),
+                  (self.bubble_box[0], self.bubble_box[1]))
 
         return img

@@ -2,10 +2,11 @@
 """龙娘桌宠 —— Windows 桌面程序入口。
 
 pythonw main.py            正常启动（无控制台）
-python  main.py --debug    带控制台，便于看报错
+python  main.py            带控制台，便于看报错
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import sys
@@ -14,15 +15,29 @@ import tkinter as tk
 import tkinter.messagebox as mbox
 from tkinter import simpledialog
 
-from PIL import Image, ImageTk
+from PIL import ImageTk
 
 from pet.chat import ChatEngine
 from pet.core import KeyPoller, Scene, UIState
 from pet.tray import TrayIcon
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.path.join(ROOT, "config.json")
-SCENE_PATH = os.path.join(ROOT, "assets", "scene.png")
+
+def _base_dir():
+    """打包成 exe 后，资源在临时解包目录，配置要放在 exe 旁边。"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _res_dir():
+    if getattr(sys, "frozen", False):
+        return getattr(sys, "_MEIPASS", _base_dir())
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+BASE_DIR = _base_dir()
+CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+SCENE_PATH = os.path.join(_res_dir(), "assets", "scene.png")
 
 DEFAULT_CONFIG = {
     "mode": "local",
@@ -30,7 +45,7 @@ DEFAULT_CONFIG = {
     "topmost": True,
     "autostart": False,
     "hotkey_hide": "f8",
-    "window": {"width": 375, "height": 227},
+    "height": 1080,          # 目标窗口高度（自动等比换算宽度）
     "deepseek": {
         "api_key": "",
         "model": "deepseek-chat",
@@ -38,22 +53,58 @@ DEFAULT_CONFIG = {
     },
 }
 
-KB_BOX = (760, 430, 1672, 941)          # 键盘区域，用于局部刷新
 KEY_QUOTES = ["嗯？是按下了 {k} 呢～", "这个键，我记住啦：{k}", "{k} 吗？手感不错嘛。"]
 
 
+def enable_dpi_awareness():
+    """让窗口按物理像素渲染，1080p 下文字不糊。"""
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)   # PER_MONITOR_AWARE
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def app_command():
+    """返回写进注册表的启动命令（打包后指向 exe 本身）。"""
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    exe = pyw if os.path.exists(pyw) else sys.executable
+    return f'"{exe}" "{os.path.join(BASE_DIR, "main.py")}"'
+
+
+def write_autostart(enable: bool) -> bool:
+    """写 / 删 HKCU Run 项，返回是否成功。"""
+    import winreg
+    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                         r"Software\Microsoft\Windows\CurrentVersion\Run", 0,
+                         winreg.KEY_SET_VALUE)
+    try:
+        if enable:
+            winreg.SetValueEx(key, "DragonPet", 0, winreg.REG_SZ, app_command())
+        else:
+            try:
+                winreg.DeleteValue(key, "DragonPet")
+            except FileNotFoundError:
+                pass
+    finally:
+        winreg.CloseKey(key)
+    return True
+
+
 def load_config():
-    cfg = DEFAULT_CONFIG.copy()
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
     if os.path.exists(CONFIG_PATH):
         try:
             with open(CONFIG_PATH, encoding="utf-8") as f:
-                saved = json.load(f)
-            cfg.update(saved)
+                cfg.update(json.load(f))
         except Exception:
             pass
     else:
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(DEFAULT_CONFIG, f, ensure_ascii=False, indent=2)
+        save_config(cfg)
     return cfg
 
 
@@ -70,39 +121,35 @@ class DragonPet:
         self.cfg = load_config()
         self.state = UIState(mode=self.cfg.get("mode", "local"),
                              monitor=bool(self.cfg.get("monitor", True)))
-        self.scene = Scene(SCENE_PATH)
-        self.chat = ChatEngine(self.cfg)
 
         self.root = tk.Tk()
+        self.root.withdraw()
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+
+        # ---- 尺寸：默认高度 1080，屏幕装不下时等比缩 ----
+        target_h = int(self.cfg.get("height", 1080))
+        scale = min(target_h / 941.0, (sw - 80) / 1672.0, (sh - 90) / 941.0)
+        scale = max(0.25, min(scale, 1.6))
+        self.scene = Scene(SCENE_PATH, scale=scale)
+        self.chat = ChatEngine(self.cfg)
+
         self.root.title("龙娘桌宠")
         self.root.overrideredirect(True)
         if self.cfg.get("topmost", True):
             self.root.attributes("-topmost", True)
+        x = max(0, sw - self.scene.w - 24)
+        y = max(0, sh - self.scene.h - 60)
+        self.root.geometry(f"{self.scene.w}x{self.scene.h}+{x}+{y}")
 
-        # 目标窗口尺寸（默认按红线区域 375×227 等比缩放）
-        box = self.cfg.get("window") or {}
-        tw = int(box.get("width", 375))
-        th = int(box.get("height", 227))
-        self.scale = float(self.cfg.get("scale") or min(tw / self.scene.w, th / self.scene.h))
-        self.vw = max(120, int(self.scene.w * self.scale))
-        self.vh = max(80, int(self.scene.h * self.scale))
-
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        x = max(0, sw - self.vw - 27)
-        y = max(0, sh - self.vh - 72)
-        self.root.geometry(f"{self.vw}x{self.vh}+{x}+{y}")
-
-        self.canvas = tk.Canvas(self.root, width=self.vw, height=self.vh,
+        self.canvas = tk.Canvas(self.root, width=self.scene.w, height=self.scene.h,
                                 highlightthickness=0, bd=0, bg="#000000")
         self.canvas.pack(fill="both", expand=True)
-        first = self.scene.compose(self.state)
-        if self.scale < 0.999:
-            first = first.resize((self.vw, self.vh), Image.BILINEAR)
-        self.tkimg = ImageTk.PhotoImage(first)
+        self.tkimg = ImageTk.PhotoImage(self.scene.compose(self.state))
         self.canvas.create_image(0, 0, image=self.tkimg, anchor="nw")
+        self.root.deiconify()
 
         self._drag = None
-        self._hit_panel = None
         self._bubble_job = None
         self._fade_job = None
         self._build_menu()
@@ -111,25 +158,17 @@ class DragonPet:
         self._start_tray()
         self._show_bubble("龙娘已上线～双击我聊天，右键看菜单。", 5200)
 
-    # ------------------------------------------------------------ 基础
+    # ------------------------------------------------------------ 菜单
     def _build_menu(self):
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="和我聊天…", command=self.ask_chat)
-        self.mode_var = tk.StringVar()
         self.menu.add_command(label="切换聊天模式", command=self.toggle_mode)
         self.mon_var = tk.BooleanVar(value=self.state.monitor)
         self.menu.add_checkbutton(label="键盘监听", command=self.toggle_monitor,
                                   variable=self.mon_var)
-        self.menu.add_checkbutton(label="开机自动启动",
-                                  command=self.toggle_autostart,
-                                  variable=tk.BooleanVar(value=bool(self.cfg.get("autostart"))))
-        self.menu.add_separator()
-        self.menu.add_separator()
-        size_menu = tk.Menu(self.menu, tearoff=0)
-        size_menu.add_command(label="小（角落 375×227）", command=lambda: self.set_scale(0.224))
-        size_menu.add_command(label="中（约 750×422）", command=lambda: self.set_scale(0.45))
-        size_menu.add_command(label="大（原始 1672×941）", command=lambda: self.set_scale(1.0))
-        self.menu.add_cascade(label="显示尺寸", menu=size_menu)
+        self.auto_var = tk.BooleanVar(value=bool(self.cfg.get("autostart")))
+        self.menu.add_checkbutton(label="开机自动启动", command=self.toggle_autostart,
+                                  variable=self.auto_var)
         self.menu.add_separator()
         self.menu.add_command(label="隐藏（F8 唤回）", command=self.hide)
         self.menu.add_command(label="退出", command=self.quit)
@@ -142,32 +181,8 @@ class DragonPet:
         self.canvas.bind("<Double-Button-1>", lambda e: self.ask_chat())
 
     # ------------------------------------------------------------ 刷新
-    def _render(self):
-        img = self.scene.compose(self.state)
-        if self.scale < 0.999:
-            img = img.resize((self.vw, self.vh), Image.BILINEAR)
-        return img
-
     def refresh(self, box=None):
-        # Pillow 12 的 PhotoImage.paste 只接受整图，这里统一整帧刷新
-        self.tkimg.paste(self._render())
-
-    def set_scale(self, s):
-        """切换显示尺寸（小 / 中 / 大），保持窗口左上角不动。"""
-        self.scale = max(0.15, min(1.0, float(s)))
-        self.vw = max(120, int(self.scene.w * self.scale))
-        self.vh = max(80, int(self.scene.h * self.scale))
-        self.cfg["scale"] = self.scale
-        save_config(self.cfg)
-        x, y = self.root.winfo_x(), self.root.winfo_y()
-        self.root.geometry(f"{self.vw}x{self.vh}+{x}+{y}")
-        self.canvas.config(width=self.vw, height=self.vh)
-        self.tkimg = ImageTk.PhotoImage(self._render())
-        self.canvas.delete("all")
-        self.canvas.create_image(0, 0, image=self.tkimg, anchor="nw")
-
-    def refresh_all(self):
-        self.refresh(None)
+        self.tkimg.paste(self.scene.compose(self.state))
 
     # ------------------------------------------------------------ 按键
     def _start_keys(self):
@@ -186,7 +201,7 @@ class DragonPet:
 
     def _glow(self, name):
         self.state.keys[name] = 1.0
-        self.refresh(KB_BOX)
+        self.refresh()
         if self._fade_job is None:
             self._fade_job = self.root.after(45, self._fade_tick)
         if len(name) == 1 or name in ("space", "enter", "esc", "tab", "backspace"):
@@ -202,34 +217,28 @@ class DragonPet:
             else:
                 self.state.keys[k] = v
                 alive = True
-        self.refresh(KB_BOX)
-        if alive:
-            self._fade_job = self.root.after(45, self._fade_tick)
-        else:
-            self._fade_job = None
+        self.refresh()
+        self._fade_job = self.root.after(45, self._fade_tick) if alive else None
 
     # ------------------------------------------------------------ 交互
     def _panel_hit(self, x, y):
-        # 画布坐标 → 原图坐标
-        x, y = x / self.scale, y / self.scale
         px0, py0, px1, py1 = self.scene.panel_box
         if not (px0 <= x <= px1 and py0 <= y <= py1):
             return None
-        lx, ly = x - px0, y - py0
-        if 96 <= ly <= 140:
+        k = self.scene.scale
+        ly = y - py0
+        if 96 * k <= ly <= 140 * k:
             return "mode"
-        if 150 <= ly <= 200 and lx > (px1 - px0) * 0.55:
+        if 150 * k <= ly <= 200 * k and x - px0 > (px1 - px0) * 0.55:
             return "monitor"
         return None
 
     def on_press(self, e):
         hit = self._panel_hit(e.x, e.y)
         if hit == "mode":
-            self._hit_panel = hit
             self.toggle_mode()
             return
         if hit == "monitor":
-            self._hit_panel = hit
             self.toggle_monitor()
             return
         self._drag = (e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y())
@@ -240,14 +249,13 @@ class DragonPet:
 
     def on_release(self, e):
         self._drag = None
-        self._hit_panel = None
 
-    # ------------------------------------------------------------ 面板动作
+    # ------------------------------------------------------------ 面板
     def toggle_mode(self):
         self.state.mode = "deepseek" if self.state.mode == "local" else "local"
         self.cfg["mode"] = self.state.mode
         save_config(self.cfg)
-        self.refresh(self.scene.panel_box)
+        self.refresh()
         tip = "DeepSeek 在线模式" if self.state.mode == "deepseek" else "本地离线模式"
         self._show_bubble("聊天模式切成：" + tip, 2200)
 
@@ -255,34 +263,28 @@ class DragonPet:
         self.state.monitor = not self.state.monitor
         self.cfg["monitor"] = self.state.monitor
         save_config(self.cfg)
-        if hasattr(self, "mon_var"):
-            self.mon_var.set(self.state.monitor)
+        self.mon_var.set(self.state.monitor)
         self.state.keys.clear()
-        self.refresh(KB_BOX)
-        self.refresh(self.scene.panel_box)
+        self.refresh()
         self._show_bubble("键盘监听已" + ("开启" if self.state.monitor else "关闭"), 1800)
 
     # ------------------------------------------------------------ 气泡
     def _show_bubble(self, text, ms=4000):
         self.state.bubble = text
         self.state.bubble_alpha = 1.0
-        self.refresh(self._bubble_region())
+        self.refresh()
         if self._bubble_job:
             self.root.after_cancel(self._bubble_job)
         self._bubble_job = self.root.after(ms, self._hide_bubble)
 
-    def _bubble_region(self):
-        x0, y0, x1, y1 = self.scene.bubble_box
-        return (x0 - 60, y0 - 40, x1 + 60, y1 + 60)
-
-    def _hide_bubble(self, step=0.0):
+    def _hide_bubble(self):
         self.state.bubble_alpha -= 0.22
         if self.state.bubble_alpha <= 0:
             self.state.bubble_alpha = 0.0
             self.state.bubble = ""
-            self.refresh(self._bubble_region())
+            self.refresh()
             return
-        self.refresh(self._bubble_region())
+        self.refresh()
         self._bubble_job = self.root.after(60, self._hide_bubble)
 
     # ------------------------------------------------------------ 聊天
@@ -314,26 +316,10 @@ class DragonPet:
     def toggle_autostart(self):
         enable = not bool(self.cfg.get("autostart"))
         try:
-            import winreg
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                                 r"Software\Microsoft\Windows\CurrentVersion\Run", 0,
-                                 winreg.KEY_SET_VALUE)
-            if enable:
-                if getattr(sys, "frozen", False):
-                    cmd = f'"{sys.executable}"'
-                else:
-                    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-                    exe = pyw if os.path.exists(pyw) else sys.executable
-                    cmd = f'"{exe}" "{os.path.join(ROOT, "main.py")}"'
-                winreg.SetValueEx(key, "DragonPet", 0, winreg.REG_SZ, cmd)
-            else:
-                try:
-                    winreg.DeleteValue(key, "DragonPet")
-                except FileNotFoundError:
-                    pass
-            winreg.CloseKey(key)
+            write_autostart(enable)
             self.cfg["autostart"] = enable
             save_config(self.cfg)
+            self.auto_var.set(enable)
             self._show_bubble("开机自启已" + ("打开" if enable else "关闭"), 2000)
         except Exception as e:
             mbox.showerror("设置失败", str(e))
@@ -366,11 +352,25 @@ class DragonPet:
 
 
 def main():
+    if "--autostart" in sys.argv:
+        i = sys.argv.index("--autostart")
+        val = True
+        if i + 1 < len(sys.argv):
+            val = sys.argv[i + 1].lower() in ("1", "on", "true", "yes")
+        try:
+            write_autostart(val)
+            cfg = load_config()
+            cfg["autostart"] = val
+            save_config(cfg)
+            print("autostart", "on" if val else "off", "->", app_command())
+        except Exception as e:
+            print("failed:", e)
+        return
+    enable_dpi_awareness()
     if not os.path.exists(SCENE_PATH):
         print("缺少素材：", SCENE_PATH)
         return
-    app = DragonPet()
-    app.run()
+    DragonPet().run()
 
 
 if __name__ == "__main__":

@@ -1,16 +1,19 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """聊天后端：本地离线（规则） + DeepSeek 在线（OpenAI 兼容接口）。"""
 from __future__ import annotations
 
 import json
 import os
 import random
+import sys
 import time
 import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+if getattr(sys, "frozen", False):
+    ROOT = os.path.dirname(sys.executable)   # 打包后写到 exe 旁边
 MEM_PATH = os.path.join(ROOT, "memory.json")
 
 SYSTEM_PROMPT = (
