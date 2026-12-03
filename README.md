@@ -1,4 +1,4 @@
-# 龙娘桌宠（Dragon Pet）
+<img width="279" height="295" alt="ac789b7b-ca0c-47fc-88cc-e15f5ae0badf" src="https://github.com/user-attachments/assets/b21a0d9e-529a-481e-8385-ca7d4ecfc899" /><img width="347" height="341" alt="image" src="https://github.com/user-attachments/assets/9f232565-015f-4908-9e2f-d12d107dc72b" /># 龙娘桌宠（Dragon Pet）
 银白长发龙娘常驻桌面，**敲哪个键，键盘上对应的键就发光**，
 右上角是真正可点的控制面板（状态 / 聊天模式 / 键盘监听开关），右键角色可以和她说句话。
 
@@ -34,6 +34,12 @@ dragon-pet/
 | 右键 | 菜单：聊天、模式、监听、开机自启、隐藏、退出 |
 | 双击托盘图标 | 显示 / 隐藏 |
 | `F8` | 全局显示 / 隐藏（`config.json` 里可改 `hotkey_hide`） |
+
+
+ 
+
+
+
 
 #
 
