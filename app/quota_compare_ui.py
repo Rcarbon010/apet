@@ -1,0 +1,372 @@
+"""Quota history, styled like the existing data panel."""
+from theme_registry import color as theme_color
+from theme_runtime import set_theme_style,theme_style_source
+from datetime import datetime
+from PySide6.QtCore import Qt,QRectF,QPointF,Signal,QTimer,QAbstractAnimation
+from PySide6.QtGui import QPainter,QColor,QPen,QFontMetrics,QPolygonF
+from PySide6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLabel,QSizePolicy,QToolButton,QProgressBar,QScrollArea
+from typography import ui_font as font,FONT_CSS
+from ui_theme import INK,MUTED,PRIMARY,ACCENT,PANEL,SELECTED,BORDER
+from token_calendar import compact_tokens
+from chart_reveal import RasterChart,ChartReveal,bar_shape
+from rate_chart import ComboChart
+from choice_controls import ChoiceCombo
+from settings_controls import motion_enabled
+from project_cost_ui import ExplanationOverlay
+from quota_history import capacity_reference,current_reference,cycle_label,segment_hover,REFERENCE_BADGE_MIN,REFERENCE_BADGE_DROP,STRICT_BADGE_REMAINING
+from report_metrics import ReportMetricPair
+from report_dates import quota_text
+
+
+def date_text(stamp):
+    return datetime.fromtimestamp(stamp).strftime('%m/%d')
+
+
+def text_label(text='',size=11,primary=False):
+    label=QLabel(text);label.setTextFormat(Qt.TextFormat.PlainText);label.setFont(font(size))
+    set_theme_style(label,FONT_CSS+f'font-size:{size}px;font-weight:{600 if primary else 400};color:{INK if primary else MUTED};background:transparent;')
+    return label
+
+
+class CyclePlot(QWidget,RasterChart,ComboChart):
+    selected=Signal(str);hoverText=Signal(str)
+    def __init__(self):
+        super().__init__();self.setFixedHeight(94);self.setMouseTracking(True)
+        self.cycles=[];self.selected_id=None;self.hits=[];self.points=[];self._resume_time=None
+        self.reveal=ChartReveal(self);self._left=38;self._max=1;self.init_combo()
+    def set_data(self,cycles,selected):
+        ordered=list(reversed(cycles));index=next((i for i,c in enumerate(ordered) if c['id']==selected),len(ordered)-1)
+        start=max(0,min(index-4,len(ordered)-8));shown=ordered[start:start+8]
+        if self.cycles==shown and self.selected_id==selected:return
+        inspecting=self.cycles[self._inspection]['id'] if 0<=self._inspection<len(self.cycles) else None
+        same_order=[c['id'] for c in self.cycles]==[c['id'] for c in shown]
+        keep=inspecting is not None and same_order
+        if not keep:self.dismiss_inspection()
+        self.cycles=shown;self.selected_id=selected
+        self._max=max([max(c['used'],c.get('estimated_total') or 0) for c in shown]+[1])
+        fm=QFontMetrics(font(11));self._left=max(37,max(fm.horizontalAdvance(compact_tokens(round(self._max*f))) for f in (0,.5,1))+6)
+        self.invalidate_layers();self.update()
+        if keep:
+            self.ensure_layers()
+            if self._popup.isVisible():self.show_inspection()
+    def chart_mode(self):return 'bars'
+    def chart_rect(self):return QRectF(self._left,10,max(1,self.width()-self._left-4),65)
+    def paintEvent(self,event):self.paint_layers()
+    def render_layers(self,p,dynamic):
+        chart=self.chart_rect();p.setFont(font(11));fm=QFontMetrics(p.font());self.hits=[];self._combo_records=[]
+        for f in (0,.5,1):
+            y=chart.bottom()-chart.height()*f;p.setPen(QPen(QColor(theme_color(BORDER)),.7));p.drawLine(QPointF(chart.left(),y),QPointF(chart.right(),y))
+            p.setPen(QColor(theme_color(MUTED)));value=compact_tokens(round(self._max*f))
+            p.drawText(QPointF(chart.left()-5-fm.horizontalAdvance(value),y+(fm.ascent()-fm.descent())/2),value)
+        slot=chart.width()/max(1,len(self.cycles))
+        for i,c in enumerate(self.cycles):
+            x=chart.left()+i*slot+2;width=max(2,slot-4)
+            estimate=c.get('estimated_total') or 0
+            if estimate:
+                height=chart.height()*estimate/self._max
+                dynamic.fillPath(bar_shape(QRectF(x,chart.bottom()-height,width,height)),QColor(theme_color(SELECTED)))
+            height=chart.height()*c['used']/self._max
+            dynamic.fillPath(bar_shape(QRectF(x,chart.bottom()-height,max(2,width*.55),height)),QColor(theme_color(ACCENT)))
+            if c['id']==self.selected_id:
+                cx=x+width/2
+                p.save();p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(theme_color(PRIMARY)))
+                p.drawPolygon(QPolygonF([QPointF(cx-4,2),QPointF(cx+4,2),QPointF(cx,7)]))
+                p.restore()
+            # The visible gutters belong to the neighbouring column's hit cell.
+            # Crossing a 4px paint gap must not destroy and recreate the popup.
+            rect=QRectF(chart.left()+i*slot,chart.top(),slot,chart.height())
+            self.hits.append((rect,c))
+            label=date_text(c['start'])
+            if c.get('end'):label+=' 至 '+date_text(c['end'])
+            rows=[('已用 Token',compact_tokens(c['used']),theme_color(ACCENT)),
+                  ('估算容量',compact_tokens(estimate) if estimate else '暂无估算',theme_color(SELECTED))]
+            low,high=c.get('estimate_low'),c.get('estimate_high')
+            has_range=bool(estimate and low and high and low<high)
+            if has_range:rows.append(('估算范围',f'{compact_tokens(low)} 至 {compact_tokens(high)}',None))
+            if c.get('remaining') is not None:rows.append(('剩余额度',f"{c['remaining']:g}%",None))
+            subtitle='按片段推算，随用法变化' if has_range and 'segments' in c else '历史额度周期'
+            self._combo_records.append(dict(rect=rect,label=label,subtitle=subtitle,rows=rows))
+        p.setPen(QColor(theme_color(MUTED)))
+        if self.cycles:
+            p.drawText(QRectF(chart.left(),77,48,16),Qt.AlignmentFlag.AlignLeft,date_text(self.cycles[0]['start']))
+            p.drawText(QRectF(chart.right()-48,77,48,16),Qt.AlignmentFlag.AlignRight,date_text(self.cycles[-1]['start']))
+        else:p.drawText(chart,Qt.AlignmentFlag.AlignCenter,'暂无历史额度记录')
+    def mouseMoveEvent(self,event):
+        self.inspect_at(event.position())
+        for rect,c in self.hits:
+            if rect.contains(event.position()):
+                self.hoverText.emit(date_text(c['start'])+' 已用 '+compact_tokens(c['used'])+' / 容量估算 '+(compact_tokens(c['estimated_total']) if c.get('estimated_total') else '—'));return
+        self.hoverText.emit('')
+    def keyPressEvent(self,event):
+        if not self.combo_key(event):super().keyPressEvent(event)
+    def focusOutEvent(self,event):
+        if event.reason()!=Qt.FocusReason.ActiveWindowFocusReason:self.leave_inspection()
+        super().focusOutEvent(event)
+    def leaveEvent(self,event):self.leave_inspection();self.hoverText.emit('');super().leaveEvent(event)
+    def mouseReleaseEvent(self,event):
+        if event.button()==Qt.MouseButton.LeftButton:
+            for rect,c in self.hits:
+                if rect.contains(event.position()):self.selected.emit(c['id']);break
+        super().mouseReleaseEvent(event)
+    def begin_reveal(self):
+        self.ensure_layers();self._resume_time=None
+        self.reveal.prepare()
+    def freeze_reveal(self):
+        if self.reveal.animation.state()==QAbstractAnimation.State.Running:self._resume_time=self.reveal.animation.currentTime()
+        self.reveal.stop()
+    def start_reveal(self):
+        if getattr(self.window(),'chart_covered',False):return
+        if not motion_enabled():self._resume_time=None;self.reveal.prepare();return
+        if self._resume_time is not None and self.isVisible():
+            value=self._resume_time;self._resume_time=None;self.reveal.animation.start();self.reveal.animation.setCurrentTime(value)
+        else:self.reveal.start()
+    def showEvent(self,event):
+        super().showEvent(event)
+        if self.reveal.pending or self._resume_time is not None:QTimer.singleShot(0,self,self.start_reveal)
+    def hideEvent(self,event):self.dismiss_inspection();self.reveal.stop();super().hideEvent(event)
+
+
+class CycleChoice(ChoiceCombo):
+    calendarRequested=Signal()
+    calendar_enabled=False
+    title='选择额度周期'
+    def display_text(self):return self.title
+    def fitted_title(self,metrics):
+        if self.isEnabled() and metrics.horizontalAdvance(self.title)>self.width()-26:
+            return getattr(self,'short_title',self.title)
+        return self.title
+    def showPopup(self):
+        if self.count() and self.isEnabled():
+            if self.calendar_enabled:self.calendarRequested.emit()
+            else:super().showPopup()
+    def paintEvent(self,event):
+        p=QPainter(self);p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setBrush(QColor(theme_color(PANEL)));p.setPen(Qt.PenStyle.NoPen)
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0,1,0,-1),7,7)
+        p.setFont(font(12));p.setPen(QColor(theme_color(INK if self.isEnabled() else MUTED)))
+        self.draw_caption(p,self.rect().adjusted(13,0,-13,0),Qt.AlignmentFlag.AlignCenter,self.fitted_title(p.fontMetrics()))
+        x=self.width()-8;y=self.height()/2
+        p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(theme_color(MUTED)))
+        p.drawPolygon(QPolygonF([QPointF(x-3,y-2),QPointF(x+3,y-2),QPointF(x,y+2)]))
+
+
+def cycle_messages(c,history,previous=None):
+    """Presentation only: keep estimate readiness separate from comparison readiness."""
+    if c is None:
+        return dict(estimate='等待周额度记录',title='暂无可对比周期',reason='记录额度与 Token 后，才能估算可用总量。',coverage=0,show_coverage=False)
+    drop=c.get('drop',0);estimate=c.get('estimated_total')
+    if history.get('pending'):estimate_note='正在补齐历史记录'
+    elif not c.get('complete'):estimate_note='记录受限，暂不估算'
+    elif not c.get('fresh'):estimate_note='刷新额度后再估算'
+    elif c.get('rise_pending'):estimate_note='额度回升待确认'
+    elif c.get('corrected'):estimate_note='额度读数曾回升，暂停估算'
+    elif estimate:estimate_note='每 1% ≈ '+compact_tokens(round(c['per_percent']))+' Token' if c.get('per_percent') else '基于本机额度与 Token 记录估算'
+    elif c.get('reference_total'):estimate_note='已有初步参考，额度再下降一些后可估算总量'
+    elif drop<5:
+        estimate_note=(f'再观察 {5-drop:g} 个百分点可估算总量' if not c['closed'] else f'仅观察 {drop:g} 个百分点，未达估算门槛')
+    else:estimate_note='缺少有效 Token 记录，暂不估算'
+    if 'segments' in c and c.get('complete') and c.get('fresh') and not history.get('pending'):
+        match=c.get('segment_comparison',{})
+        change=c.get('change')
+        title=(f'相近用法容量 {change:+.1f}%' if change is not None else '同条件涨跌暂不能判断')
+        return dict(estimate=estimate_note,title=title,reason=segment_hover(c,match,match.get('reason','')),
+                    coverage=c.get('segment_drop',0),show_coverage=False)
+    # This is a second, stricter gate. Passing it alone does not prove a match.
+    show_coverage=False
+    if history.get('pending'):title='历史记录整理中';reason='整理完成后再比较总量。'
+    elif not c.get('complete'):title='记录受限，暂不能比较';reason='补齐本机记录后再判断总量变化。'
+    elif not c.get('fresh'):title='等待最新额度';reason='刷新后再比较总量。'
+    elif c.get('rise_pending'):title='额度回升待确认';reason='等待后续读数确认，再继续估算与比较。'
+    elif c.get('corrected'):title='额度读数回升，暂停比较';reason='多次读数确认回升，这轮暂不用于总量比较。'
+    elif not c.get('plan'):title='缺少套餐记录';reason='需要确认同一套餐，避免把套餐差异当作缩水。'
+    elif drop<20:
+        title='尚不能判断总量变化';show_coverage=True
+        reason=(f'再观察 {20-drop:g} 个百分点，才达对比门槛。' if not c['closed'] else '此周期未达到 20 个百分点，不能用于历史对比。')
+    elif c.get('distinct_readings',3)<3:title='额度读数不足';reason='需要至少 3 个不同的剩余额度读数。'
+    elif not c.get('model') or c.get('model')=='未识别模型' or c.get('output_share') is None:title='模型记录不完整';reason='需要主模型及输入输出记录，才能筛选相近周期。'
+    elif c.get('model_share',0)<.7:title='模型使用较分散';reason='主模型用量占比达到 70% 后，再比较总量。'
+    elif c.get('comparison_block'):
+        title='同条件涨跌暂不能判断'
+        missing=set((c.get('workload') or {}).get('missing',[]))
+        missing.update(((previous or {}).get('workload') or {}).get('missing',[]))
+        if missing and ('记录不完整' in c['comparison_block'] or c['comparison_block'].startswith('缺少')):
+            fields='、'.join(name for name in ('速度档位','推理档位','缓存用量') if name in missing or name=='缓存用量' and '计数条件' in missing)
+            reason=('缺少'+fields+'记录，无法核对两轮条件。') if fields else c['comparison_block'].split('，暂不判断涨跌')[0]+'。'
+        else:reason=c['comparison_block'].split('，暂不判断涨跌')[0]+'。'
+    elif c.get('change') is not None:
+        change=c['change'];title=('推测容量减少 ' if change<0 else '推测容量增加 ' if change>0 else '推测容量基本持平')+(f'{abs(change):.1f}%' if change else '')
+        reason=(c.get('comparison_reason') or '相近使用条件下对照上一周期')+'。'
+    elif not estimate:title='有效用量不足';reason='缺少与额度读数对应的 Token，暂不能比较。'
+    elif '套餐已变更' in c.get('comparison_reason',''):title='套餐变化，不直接比较';reason='改用当前套餐重新积累可比周期。'
+    else:title='暂未找到可比周期';reason=c.get('comparison_reason') or '等待可比的历史记录。'
+    if c.get('capacity_factor',1)>1:
+        reason='本周期疑似扩容，已换算此前的额度读数。'+reason
+    return dict(estimate=estimate_note,title=title,reason=reason,coverage=drop,show_coverage=show_coverage)
+
+
+class QuotaCompareView(QWidget):
+    def __init__(self):
+        super().__init__();self.cycles=[];self.selected_id=None;self.history={}
+        layout=QVBoxLayout(self);layout.setContentsMargins(0,0,0,0);layout.setSpacing(5)
+        navigation=QWidget();nav=QHBoxLayout(navigation);nav.setContentsMargins(0,0,0,0);nav.setSpacing(4)
+        self.previous=QToolButton();self.next=QToolButton()
+        for button,text,title in [(self.previous,'‹','查看更早一轮额度'),(self.next,'›','查看更新一轮额度')]:
+            button.setText(text);button.setAccessibleName(title);button.setFixedSize(28,28);button.setCursor(Qt.CursorShape.PointingHandCursor)
+            set_theme_style(button,'QToolButton{'+FONT_CSS+f'font-size:16px;color:{PRIMARY};border:0;background:{PANEL};border-radius:7px;}}'
+                f'QToolButton:hover{{background:{SELECTED};}}QToolButton:pressed{{background:{BORDER};}}QToolButton:disabled{{color:{BORDER};}}')
+        self.choice=CycleChoice();self.choice.setObjectName('quota_cycle_choice');self.choice.setAccessibleName('选择哪一轮额度')
+        nav.addWidget(self.previous);nav.addWidget(self.choice,1);nav.addWidget(self.next);layout.addWidget(navigation)
+        self.period_line=text_label();self.period_line.setWordWrap(True);layout.addWidget(self.period_line)
+        self.previous.clicked.connect(lambda:self.choice.setCurrentIndex(self.choice.currentIndex()+1))
+        self.next.clicked.connect(lambda:self.choice.setCurrentIndex(self.choice.currentIndex()-1))
+        self.choice.currentIndexChanged.connect(self.select_current)
+        self.metrics=ReportMetricPair(('已用 Token','估算容量'),'quota_current_section')
+        self.used,self.estimate=self.metrics.value_labels
+        self.used.setObjectName('quota_cycle_used');self.estimate.setObjectName('quota_cycle_estimate')
+        layout.addWidget(self.metrics)
+        self.estimate_hint=text_label();self.estimate_hint.setWordWrap(True);layout.addWidget(self.estimate_hint)
+        comparison,box=self.section('quota_comparison_section')
+        heading=text_label('周期容量对照',12,True);box.addWidget(heading)
+        self.capacity_pair=QWidget();pair=QHBoxLayout(self.capacity_pair)
+        pair.setContentsMargins(0,0,0,0);pair.setSpacing(12)
+        for title,name in [('本轮用法','current_capacity'),('上一轮用法','previous_capacity')]:
+            column=QVBoxLayout();column.setSpacing(1);label=text_label(title);column.addWidget(label)
+            if name=='previous_capacity':self.baseline_title=label
+            value=text_label('—',16,True);setattr(self,name,value);column.addWidget(value);pair.addLayout(column,1)
+        box.addWidget(self.capacity_pair)
+        self.reference=text_label('',12);self.reference.setObjectName('quota_reference_change');self.reference.setWordWrap(True);box.addWidget(self.reference)
+        self.comparison=text_label('',12,True);self.comparison.setWordWrap(True);box.addWidget(self.comparison)
+        self.comparison_reason=text_label();self.comparison_reason.setWordWrap(True);box.addWidget(self.comparison_reason)
+        self.coverage_text=text_label();box.addWidget(self.coverage_text)
+        self.coverage=QProgressBar();self.coverage.setRange(0,200);self.coverage.setFixedHeight(4);self.coverage.setTextVisible(False)
+        set_theme_style(self.coverage,f'QProgressBar{{border:0;border-radius:2px;background:{BORDER};}}QProgressBar::chunk{{border-radius:2px;background:{ACCENT};}}');box.addWidget(self.coverage)
+        layout.addWidget(comparison)
+        chart,box=self.section('quota_history_section',False)
+        line=QHBoxLayout();line.setSpacing(5)
+        self.readout=text_label('历史周期',12,True);self.readout.setFixedHeight(18);self.readout.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Fixed);line.addWidget(self.readout,1)
+        self.legend=QWidget();legend=QHBoxLayout(self.legend);legend.setContentsMargins(0,0,0,0);legend.setSpacing(4)
+        for title,color in [('已用',ACCENT),('容量估算',SELECTED)]:
+            swatch=QWidget();swatch.setFixedSize(7,7);set_theme_style(swatch,f'background:{color};border-radius:2px;');legend.addWidget(swatch);legend.addWidget(text_label(title))
+        line.addWidget(self.legend);box.addLayout(line)
+        self.plot=CyclePlot();self.plot.selected.connect(self.select_id);box.addWidget(self.plot);layout.insertWidget(layout.indexOf(comparison),chart)
+        self.plot.hoverText.connect(self.show_plot_readout)
+        self.quality=''
+        self.actions=None
+    def more(self,anchor):
+        from project_cost_ui import CostActions
+        if self.actions is None:
+            self.actions=CostActions(anchor,(('估算与对比条件',self.show_rules),('官方 Credits 价表',self.show_rates)))
+            self.destroyed.connect(self.actions.deleteLater)
+        self.actions.toggle()
+    def subpage_host(self):
+        ancestor=self.parentWidget()
+        while ancestor is not None:
+            if isinstance(ancestor,QScrollArea):return ancestor.viewport()
+            ancestor=ancestor.parentWidget()
+        return self
+    def show_rates(self):
+        from official_rates_ui import OfficialRatesPage
+        host=self.subpage_host()
+        page=next((p for p in host.findChildren(OfficialRatesPage) if not p.isHidden()),None)
+        if page:page.raise_();return
+        for explanation in host.findChildren(ExplanationOverlay):explanation.close()
+        self.rates_page=OfficialRatesPage(host)
+    def show_plot_readout(self,value):
+        self.plot.setAccessibleDescription(value)
+    def section(self,name,filled=True):
+        card=QWidget();card.setObjectName(name);set_theme_style(card,f'QWidget#{name}{{background:{PANEL if filled else "transparent"};border-radius:8px;}}')
+        box=QVBoxLayout(card);box.setContentsMargins(8 if filled else 0,6 if filled else 0,8 if filled else 0,6 if filled else 0);box.setSpacing(3)
+        return card,box
+    def show_rules(self):
+        host=self.subpage_host()
+        if any(page.isVisible() for page in host.findChildren(ExplanationOverlay)):return
+        from official_rates_ui import OfficialRatesPage
+        for page in host.findChildren(OfficialRatesPage):page.close()
+        self.explanation=ExplanationOverlay(host,'估算与对比条件',[
+            ('估算总量','已记录的额度下降达到 5 个百分点，且对应 Token 记录完整、额度新鲜、读数连续。'),
+            ('同条件对比',f'周剩余降到 {STRICT_BADGE_REMAINING}% 后才提示涨跌。至少配对三段用法相近的有效记录，且方向一致、估算范围不重叠。'),
+            ('参考差异',f'每段至少观察 5 个百分点，取多段中位数。两轮各按当轮用法估算，积累 {REFERENCE_BADGE_DROP} 个有效百分点且估算趋稳后显示参考差异。'),
+            ('本轮记录',self.quality)])
+    def set_snapshot(self,snapshot):
+        self.history=snapshot.get('quota_history') or {};self.cycles=self.history.get('cycles') or []
+        if self.selected_id not in {c['id'] for c in self.cycles}:self.selected_id=self.cycles[0]['id'] if self.cycles else None
+        labels=[(self.caption(c),c['id']) for c in self.cycles]
+        if labels!=[(self.choice.itemText(i),self.choice.itemData(i)) for i in range(self.choice.count())]:
+            blocked=self.choice.blockSignals(True);self.choice.clear()
+            for title,key in labels:self.choice.addItem(title,key)
+            self.choice.setCurrentIndex(self.choice.findData(self.selected_id));self.choice.blockSignals(blocked)
+        self.update_selected()
+    def caption(self,c):
+        return self.cycle_title(c)+'  '+datetime.fromtimestamp(c['start']).strftime('%m/%d %H:%M')
+    def cycle_title(self,c):
+        if not c['closed']:return '本轮额度'
+        index=next((i for i,x in enumerate(self.cycles) if x['id']==c['id']),0)
+        rank=index+(1 if self.cycles and self.cycles[0]['closed'] else 0)
+        return '上一轮额度' if rank<=1 else f'前{rank}轮额度'
+    def select_current(self,*args):
+        # The window and chart stay visible while the selected cycle settles.
+        # A caption crossfade makes both dates faint during consecutive clicks.
+        self.selected_id=self.choice.currentData()
+        enabled=self.updatesEnabled()
+        if enabled:self.setUpdatesEnabled(False)
+        try:self.update_selected()
+        finally:
+            if enabled:self.setUpdatesEnabled(True)
+    def select_id(self,key):
+        index=self.choice.findData(key)
+        if index>=0:self.choice.setCurrentIndex(index)
+    def update_selected(self):
+        c=next((c for c in self.cycles if c['id']==self.selected_id),None)
+        self.choice.setEnabled(bool(self.cycles));self.plot.set_data(self.cycles,self.selected_id)
+        index=self.choice.currentIndex();self.previous.setEnabled(index>=0 and index<len(self.cycles)-1);self.next.setEnabled(index>0)
+        older=self.cycles[index+1] if 0<=index<len(self.cycles)-1 else None
+        baseline=next((row for row in self.cycles if c and row['id']==c.get('baseline_cycle_id')),None)
+        older=baseline or older
+        current_total=c.get('estimated_total') if c else None
+        previous_total=older.get('estimated_total') if older else None
+        matched=(c or {}).get('segment_comparison',{})
+        if matched.get('sign'):
+            current_total=round(matched['current']['total'])
+            previous_total=round(matched['previous']['total'])
+        self.capacity_pair.setVisible(bool(older and (current_total or previous_total)))
+        self.current_capacity.setText(compact_tokens(current_total) if current_total else '—')
+        self.previous_capacity.setText(compact_tokens(previous_total) if previous_total else '—')
+        self.baseline_title.setText('对照 '+datetime.fromtimestamp(older['start']).strftime('%m/%d') if older and older.get('start') else '对照周期')
+        reference_for=capacity_reference if c and c['closed'] else current_reference
+        reference=reference_for(c,older,self.history.get('pending',False))
+        change=reference['change']
+        observing=reference.get('observing')
+        self.reference.setVisible(bool(observing or change is not None) and (not c or c.get('change') is None or bool(c.get('comparison_block'))))
+        self.reference.setText(('初步参考差异 ' if reference['preliminary'] else '参考差异 ')+
+                               (f'{change:+.1f}%' if change else '0.0%')+
+                               (' · 未达卡片提示门槛' if change is not None and abs(change)<REFERENCE_BADGE_MIN else ' · 按各自用法'))
+        if observing:self.reference.setText('参考差异观察中')
+        baseline_note=('对照'+cycle_label(older)+'。') if older else ''
+        reference_note=baseline_note+(observing or reference['reason'])
+        if c and 'segments' in c:reference_note=segment_hover(c,matched,matched.get('reason',''))+'\n'+reference_note
+        self.reference.setToolTip(reference_note)
+        self.reference.setAccessibleDescription(reference_note)
+        presentation=cycle_messages(c,self.history,older)
+        self.estimate_hint.setText(presentation['estimate']);self.estimate_hint.setVisible(not c or not c.get('estimated_total'));self.comparison.setText(presentation['title']);self.comparison_reason.setText(presentation['reason'])
+        self.coverage.setVisible(presentation['show_coverage']);self.coverage_text.setVisible(presentation['show_coverage'])
+        self.coverage.setValue(round(min(20,presentation['coverage'])*10));self.coverage_text.setText(f"已观察 {presentation['coverage']:g} / 20 个百分点")
+        if not c:
+            self.choice.title='暂无额度周期';self.choice.setAccessibleDescription('');self.choice.animate_caption(self.choice.title,False);self.period_line.setText('重置后开始记录新一轮')
+            self.metrics.set_values('—','—');self.quality='缺少额度记录，无法只靠 Token 还原总量。';return
+        self.choice.title=quota_text(c);self.choice.short_title=quota_text(c,compact=True)
+        self.choice.setAccessibleDescription(self.choice.title);self.choice.animate_caption(self.choice.title,False)
+        kind={'natural':'自然重置','extra':'额外补充','inferred':'起点推定','changed':'套餐或窗口变化'}.get(c['kind'],'起点推定')
+        self.period_line.setText(kind);self.period_line.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.metrics.set_values(compact_tokens(c['used']),compact_tokens(c['estimated_total']) if c['estimated_total'] else '—')
+        parts=[]
+        if self.history.get('pending'):parts.append('正在补齐历史记录')
+        elif not c['complete']:parts.append('部分记录受限')
+        elif c.get('cached'):parts.append('保留上次完整统计')
+        elif not c['fresh']:parts.append('额度待刷新')
+        elif c.get('rise_pending'):parts.append('额度回升待确认')
+        elif c.get('corrected'):parts.append('额度读数曾回升，本轮不推测')
+        else:parts.append(f"已记录额度下降 {c['drop']:g} 个百分点")
+        if c.get('per_percent'):parts.append('每 1% ≈ '+compact_tokens(round(c['per_percent']))+' Token')
+        if c.get('model'):parts.append('主模型 '+c['model']+f"（{c.get('model_share',0):.0%}）")
+        self.quality='\n'.join(parts)
