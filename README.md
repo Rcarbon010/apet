@@ -3,7 +3,7 @@
 <img width="231" height="370" alt="屏幕截图 2026-12-30 222020" src="https://github.com/user-attachments/assets/ec7da39f-3606-460d-841f-166342e70548" />
 <img width="284" height="752" alt="屏幕截图 2026-12-30 222101" src="https://github.com/user-attachments/assets/dd19c5d9-cea9-4ad6-8bb9-6e3c0ca5faf4" />
 <img width="180" height="222" alt="屏幕截图 2026-12-30 222128" src="https://github.com/user-attachments/assets/ab8daef8-1871-4c71-bffd-f8d4efe197b1" />
-
+###新版较于旧版聊天可离线可连api，额度更清晰
 
 > 在桌面陪你工作的白龙，也是 Codex 任务状态、额度与 Token 数据面板。
 
